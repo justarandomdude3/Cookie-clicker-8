@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Super Cookie Clicker</title>
+  <style>
+    body { font-family: Arial, sans-serif; text-align: center; background: #fdf6e3; }
+    h1 { margin-top: 10px; }
+    button { margin: 5px; padding: 10px 20px; font-size: 16px; cursor: pointer; }
+    #clickButton {
+      font-size: 144px;   /* 3x bigger */
+      padding: 60px 120px;
+      transition: transform 0.1s;
+    }
+    #clickButton:active { transform: scale(0.9); }
+    #winScreen {
+      display: none; position: fixed; inset: 0;
+      background: rgba(0,0,0,0.8); color: white; font-size: 40px;
+      display: flex; justify-content: center; align-items: center; flex-direction: column;
+    }
+    .section-title { margin-top: 18px; font-weight: bold; }
+    .row { margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <h1 id="winText">Cookies needed to win: 1e100</h1>
+  <h2>Cookies: <span id="score">0</span></h2>
+  <button id="clickButton" onclick="clickCookie()">🍪 Click Me</button>
+
+  <div class="section-title">Click Upgrades (+1 → +10)</div>
+  <div id="clickUpgrades"></div>
+
+  <div class="section-title">Multipliers</div>
+  <div id="multipliers"></div>
+
+  <div class="section-title">Towers (Passive CPS)</div>
+  <div id="autoClickers"></div>
+
+  <div class="section-title">Prestige</div>
+  <div class="row">
+    <button onclick="prestige()">Prestige (resets, adds multiplier)</button>
+  </div>
+  <p>Prestige Multiplier: <span id="prestigePoints">1</span>x</p>
+  <p>Next Prestige Boost: <span id="nextPrestige">0</span>x (gained if you prestige now)</p>
+
+  <div class="row">
+    <button onclick="saveGame()">💾 Save</button>
+    <button onclick="loadGame(); updateDisplay();">📂 Load</button>
+    <button onclick="hardReset()">🗑️ Hard Reset</button>
+  </div>
+
+  <div id="winScreen">
+    <p>You Win! 🎉</p>
+    <button onclick="restartGame()">Continue</button>
+  </div>
+
+<script>
+/* =========================
+   Core State (BigInt-safe)
+   ========================= */
+let score = 0n;
+let clickPower = 1n;             // base click power affected by upgrades/multipliers
+let prestigePoints = 1n;         // overall multiplier (starts at 1x)
+let currentWinIndex = 0;         // how many wins you've advanced through
+// Win goals: 1e100, 1e100, 1e200, 1e300
+const winGoals = [10n**100n, 10n**100n, 10n**200n, 10n**300n];
+
+/* =========================
+   Formatting for big nums
+   ========================= */
+function formatBigInt(n) {
+  const undecillion = 10n**36n;
+  if (n < undecillion) return n.toString();
+  const str = n.toString();
+  const exp = str.length - 1;
+  const firstDigits = str.slice(0, 3);
+  return `${firstDigits}e+${exp}`;
+}
+
+/* =========================
+   Click Upgrades (+1 → +10)
+   - Base cost scales per level (1.5x per level base)
+   - Each purchase increases that upgrade’s cost by 1.2x
+   ========================= */
+let clickUpgrades = [];
+function baseClickUpgradeCost(level) {
+  // base: 10 * (1.5)^(level-1)
+  const base = Math.floor(10 * Math.pow(1.5, level - 1));
+  return BigInt(base);
+}
+function initClickUpgrades() {
+  clickUpgrades = [];
+  for (let i = 1; i <= 10; i++) {
+    clickUpgrades.push({ level: i, bonus: BigInt(i), cost: baseClickUpgradeCost(i) });
+  }
+}
+
+/* =========================
+   Multipliers
+   - Always have x2..x5 at start
+   - Unlock x6..x8 after 2 wins (when goal is 1e200)
+   - Unlock x9..x10 after 3 wins (when goal is 1e300)
+   - Costs triple on purchase
+   ========================= */
+const baseMultipliers = [
+  { name: "x2", mult: 2n,  baseCost: 100n,          unlockAt: 0 },
+  { name: "x3", mult: 3n,  baseCost: 300n,          unlockAt: 0 },
+  { name: "x4", mult: 4n,  baseCost: 1200n,         unlockAt: 0 },
+  { name: "x5", mult: 5n,  baseCost: 6000n,         unlockAt: 0 },
+  // Tier 2 (after 2 wins)
+  { name: "x6", mult: 6n,  baseCost: 10n**9n,       unlockAt: 2 },
+  { name: "x7", mult: 7n,  baseCost: 10n**12n,      unlockAt: 2 },
+  { name: "x8", mult: 8n,  baseCost: 10n**15n,      unlockAt: 2 },
+  // Tier 3 (after 3 wins)
+  { name: "x9",  mult: 9n,  baseCost: 10n**18n,     unlockAt: 3 },
+  { name: "x10", mult: 10n, baseCost: 10n**21n,     unlockAt: 3 },
+];
+let multipliers = [];
+function initMultipliers() {
+  multipliers = baseMultipliers
+    .filter(m => currentWinIndex >= m.unlockAt)
+    .map(m => ({ name: m.name, mult: m.mult, cost: m.baseCost, unlockAt: m.unlockAt }));
+}
+
+/* =========================
+   Towers (CPS)
+   - Each tower’s CPS = baseCost / 5
+   - Tier 1 available from start
+   - Tier 2 unlocks after 2 wins (costs around 1e14+)
+   - Tier 3 unlocks after 3 wins (even larger)
+   - Buying a tower doubles its cost (gentle growth)
+   ========================= */
+const towerDefs = [
+  // Tier 1
+  { name: "Cursor",        baseCost: 15n,            unlockAt: 0 },
+  { name: "Grandma",       baseCost: 100n,           unlockAt: 0 },
+  { name: "Farm",          baseCost: 500n,           unlockAt: 0 },
+  { name: "Factory",       baseCost: 3000n,          unlockAt: 0 },
+  { name: "Mine",          baseCost: 10000n,         unlockAt: 0 },
+  { name: "Bank",          baseCost: 50000n,         unlockAt: 0 },
+  { name: "Temple",        baseCost: 200000n,        unlockAt: 0 },
+  { name: "Wizard Tower",  baseCost: 1000000n,       unlockAt: 0 },
+  { name: "Shipment",      baseCost: 10000000n,      unlockAt: 0 },
+  { name: "Portal",        baseCost: 100000000n,     unlockAt: 0 },
+  { name: "Time Machine",  baseCost: 1000000000n,    unlockAt: 0 },
+  // Tier 2 (after two wins; start ~ 100T = 1e14)
+  { name: "Quantum Forge", baseCost: 10n**14n,       unlockAt: 2 },
+  { name: "Dyson Plant",   baseCost: 10n**15n,       unlockAt: 2 },
+  { name: "Nano Swarm",    baseCost: 10n**16n,       unlockAt: 2 },
+  { name: "Matter Printer",baseCost: 10n**17n,       unlockAt: 2 },
+  // Tier 3 (after three wins)
+  { name: "Reality Engine",baseCost: 10n**18n,       unlockAt: 3 },
+  { name: "Multiverse Hub",baseCost: 10n**19n,       unlockAt: 3 },
+  { name: "Chrono Core",   baseCost: 10n**20n,       unlockAt: 3 },
+  { name: "Singularity Lab",baseCost:10n**21n,       unlockAt: 3 },
+];
+
+let towers = [];
+function buildTower(tdef) {
+  const cps = tdef.baseCost / 5n;
+  return { name: tdef.name, baseCost: tdef.baseCost, cost: tdef.baseCost, cps, amount: 0n, unlockAt: tdef.unlockAt };
+}
+function initTowers() {
+  towers = towerDefs
+    .filter(t => currentWinIndex >= t.unlockAt)
+    .map(buildTower);
+}
+
+/* =========================
+   Core actions
+   ========================= */
+function clickCookie() {
+  score += clickPower * prestigePoints;
+  updateDisplay();
+  checkWin();
+}
+
+function buyClickUpgrade(i) {
+  const cu = clickUpgrades[i];
+  if (!cu) return;
+  if (score >= cu.cost) {
+    score -= cu.cost;
+    clickPower += cu.bonus;
+    // cost *= 1.2 (BigInt-safe by integer math: *12/10)
+    cu.cost = (cu.cost * 12n) / 10n;
+    updateDisplay();
+  }
+}
+
+function buyMultiplier(i) {
+  const m = multipliers[i];
+  if (!m) return;
+  if (score >= m.cost) {
+    score -= m.cost;
+    clickPower *= m.mult;
+    m.cost *= 3n; // triple after each buy
+    updateDisplay();
+  }
+}
+
+function buyTower(i) {
+  const t = towers[i];
+  if (!t) return;
+  if (score >= t.cost) {
+    score -= t.cost;
+    t.amount += 1n;
+    t.cost *= 2n;  // double cost each time
+    updateDisplay();
+  }
+}
+
+/* Passive generation each second */
+setInterval(() => {
+  let add = 0n;
+  towers.forEach(t => {
+    add += t.cps * t.amount * prestigePoints;
+  });
+  score += add;
+  updateDisplay();
+  checkWin();
+}, 1000);
+
+/* Prestige: linear boost based on current cookies */
+function prestige() {
+  const boost = score / 1000000n; // 1 per 1e6 cookies
+  if (boost > 0n) {
+    prestigePoints += boost; // permanent until hard reset
+  }
+  score = 0n;
+  clickPower = 1n;
+
+  // Reset costs/amounts; keep unlocks
+  initClickUpgrades();
+  initMultipliers();
+  towers = towers.map(t => {
+    const fresh = buildTower(t);
+    return fresh;
+  });
+
+  updateDisplay();
+}
+
+/* Win logic: show modal, on continue advance to next goal & unlock new content */
+function checkWin() {
+  if (score >= winGoals[currentWinIndex]) {
+    document.getElementById("winScreen").style.display = "flex";
+  }
+}
+
+function restartGame() {
+  document.getElementById("winScreen").style.display = "none";
+  score = 0n;
+  clickPower = 1n;
+
+  // Advance win index, cap at last goal
+  if (currentWinIndex < winGoals.length - 1) currentWinIndex++;
+
+  // Re-initialize upgrades/towers with new unlocks available
+  initClickUpgrades();
+  initMultipliers();
+  initTowers();
+
+  updateDisplay();
+}
+
+/* =========================
+   Save / Load / Hard Reset
+   ========================= */
+function saveGame() {
+  const saveObj = {
+    score: score.toString(),
+    clickPower: clickPower.toString(),
+    prestigePoints: prestigePoints.toString(),
+    currentWinIndex,
+    // store upgrades
+    clickUpgrades: clickUpgrades.map(cu => ({ level: cu.level, bonus: cu.bonus.toString(), cost: cu.cost.toString() })),
+    multipliers: multipliers.map(m => ({ name: m.name, mult: m.mult.toString(), cost: m.cost.toString(), unlockAt: m.unlockAt })),
+    towers: towers.map(t => ({ name: t.name, baseCost: t.baseCost.toString(), cost: t.cost.toString(), cps: t.cps.toString(), amount: t.amount.toString(), unlockAt: t.unlockAt })),
+  };
+  localStorage.setItem("scc_save", JSON.stringify(saveObj));
+}
+
+function loadGame() {
+  const raw = localStorage.getItem("scc_save");
+  if (!raw) {
+    // first run
+    initClickUpgrades();
+    initMultipliers();
+    initTowers();
+    return;
+  }
+  try {
+    const data = JSON.parse(raw);
+
+    score = BigInt(data.score || "0");
+    clickPower = BigInt(data.clickPower || "1");
+    prestigePoints = BigInt(data.prestigePoints || "1");
+    currentWinIndex = Number.isInteger(data.currentWinIndex) ? data.currentWinIndex : 0;
+
+    // rebuild with current unlock rules first
+    initClickUpgrades();
+    initMultipliers();
+    initTowers();
+
+    // then apply saved states where indices/names match
+    if (Array.isArray(data.clickUpgrades)) {
+      data.clickUpgrades.forEach((cu, i) => {
+        if (clickUpgrades[i]) {
+          clickUpgrades[i].cost = BigInt(cu.cost);
+        }
+      });
+    }
+    if (Array.isArray(data.multipliers)) {
+      // map by name for safety
+      const map = new Map(multipliers.map((m, i) => [m.name, i]));
+      data.multipliers.forEach(sm => {
+        if (map.has(sm.name)) {
+          const idx = map.get(sm.name);
+          multipliers[idx].cost = BigInt(sm.cost);
+        }
+      });
+    }
+    if (Array.isArray(data.towers)) {
+      const map = new Map(towers.map((t, i) => [t.name, i]));
+      data.towers.forEach(st => {
+        if (map.has(st.name)) {
+          const idx = map.get(st.name);
+          towers[idx].cost = BigInt(st.cost);
+          towers[idx].amount = BigInt(st.amount);
+        }
+      });
+    }
+  } catch(e) {
+    console.warn("Save load error", e);
+    // fallback to fresh
+    initClickUpgrades();
+    initMultipliers();
+    initTowers();
+  }
+}
+
+function hardReset() {
+  localStorage.removeItem("scc_save");
+  score = 0n;
+  clickPower = 1n;
+  prestigePoints = 1n;
+  currentWinIndex = 0;
+  initClickUpgrades();
+  initMultipliers();
+  initTowers();
+  updateDisplay();
+}
+
+/* =========================
+   UI refresh
+   ========================= */
+function updateDisplay() {
+  // score & win text
+  document.getElementById("score").innerText = formatBigInt(score);
+  document.getElementById("winText").innerText =
+    `Cookies needed to win: ${formatBigInt(winGoals[currentWinIndex])}`;
+
+  // next prestige preview
+  const nextBoost = score / 1000000n;
+  document.getElementById("nextPrestige").innerText = nextBoost.toString();
+  document.getElementById("prestigePoints").innerText = prestigePoints.toString();
+
+  // click upgrades
+  const cuDiv = document.getElementById("clickUpgrades");
+  cuDiv.innerHTML = "";
+  clickUpgrades.forEach((cu, i) => {
+    const btn = document.createElement("button");
+    btn.innerText = `+${cu.bonus} Click (Cost: ${formatBigInt(cu.cost)})`;
+    btn.onclick = () => buyClickUpgrade(i);
+    cuDiv.appendChild(btn);
+  });
+
+  // multipliers (unlocked set)
+  const mDiv = document.getElementById("multipliers");
+  mDiv.innerHTML = "";
+  multipliers.forEach((m, i) => {
+    const btn = document.createElement("button");
+    btn.innerText = `${m.name} (Cost: ${formatBigInt(m.cost)})`;
+    btn.onclick = () => buyMultiplier(i);
+    mDiv.appendChild(btn);
+  });
+
+  // towers with CPS before-buy and total
+  const tDiv = document.getElementById("autoClickers");
+  tDiv.innerHTML = "";
+  towers.forEach((t, i) => {
+    const btn = document.createElement("button");
+    btn.innerText =
+      `${t.name} x${t.amount} `
+      + `(Cost: ${formatBigInt(t.cost)}, `
+      + `+${formatBigInt(t.cps)} each, `
+      + `Total: +${formatBigInt(t.cps * t.amount)} /sec)`;
+    btn.onclick = () => buyTower(i);
+    tDiv.appendChild(btn);
+  });
+}
+
+/* Autosave every 5s */
+setInterval(saveGame, 5000);
+
+/* Init */
+loadGame();
+updateDisplay();
+</script>
+</body>
+</html>
